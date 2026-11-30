@@ -50,8 +50,9 @@ async def test_request_with_retry_waits_retry_after_on_quota_body_then_succeeds(
 
 
 @respx.mock
-async def test_request_with_retry_caps_retry_after():
-    """An absurd Retry-After is capped so one request can't block for minutes."""
+async def test_request_with_retry_gives_up_on_retry_after_beyond_cap():
+    """A Retry-After longer than the cap is never retried early (APS asks callers to
+    wait the full period): the call gives up at once, carrying the hint."""
     route = respx.get(f"{BASE}/anything")
     route.side_effect = [
         httpx.Response(429, json=QUOTA_BODY, headers={"Retry-After": "900"}),
@@ -60,9 +61,29 @@ async def test_request_with_retry_caps_retry_after():
     sleep = AsyncMock()
     with patch("aps_mcp.asyncio.sleep", sleep):
         async with httpx.AsyncClient() as client:
-            await aps_mcp._request_with_retry(client, "get", f"{BASE}/anything")
+            with pytest.raises(aps_mcp.APSQuotaError) as exc:
+                await aps_mcp._request_with_retry(client, "get", f"{BASE}/anything")
 
-    sleep.assert_awaited_once_with(aps_mcp._RETRY_AFTER_CAP)
+    assert route.call_count == 1
+    sleep.assert_not_awaited()
+    assert exc.value.retry_after == 900
+
+
+@respx.mock
+async def test_request_with_retry_can_return_final_429_instead_of_raising():
+    """Bulk tools record each row's outcome: with raise_on_exhausted=False the last
+    429 comes back as a response after the retries are spent."""
+    route = respx.get(f"{BASE}/anything").mock(
+        return_value=httpx.Response(429, json=QUOTA_BODY, headers={"Retry-After": "5"})
+    )
+    with patch("aps_mcp.asyncio.sleep", AsyncMock()):
+        async with httpx.AsyncClient() as client:
+            r = await aps_mcp._request_with_retry(
+                client, "get", f"{BASE}/anything", max_retries=2, raise_on_exhausted=False
+            )
+
+    assert r.status_code == 429
+    assert route.call_count == 3
 
 
 @respx.mock

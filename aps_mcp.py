@@ -662,8 +662,9 @@ def _quota_message(r: "httpx.Response") -> str:
 # Limits from the published table (requests/minute). Paths are the URL path
 # with `/project/v1` / `/data/v1` stripped and every id segment replaced by
 # `{id}`. Data Management endpoints not listed here get `_DM_DEFAULT_LIMIT`
-# (the table's floor). Non-Data-Management APIs (ACC Admin, HQ, Issues,
-# Reviews, BIM 360 Docs) publish their limits separately and are not paced.
+# (the table's floor). The other APS services publish their own limits —
+# per endpoint (BIM 360 Docs) or per endpoint *group* (Admin, HQ, Issues,
+# Reviews, RFIs, Submittals, Data Connector, OSS) — see `_rate_limit_for()`.
 
 _DM_ENDPOINT_LIMITS: dict[tuple[str, str], int] = {
     ("GET", "/hubs"): 50,
@@ -747,6 +748,74 @@ def _dm_endpoint_key(method: str, url: str) -> "tuple[str, str] | None":
     return method.upper(), "/" + "/".join(out)
 
 
+# BIM 360 Docs (Document Management) limits are per endpoint
+# (https://aps.autodesk.com/en/docs/bim360/v1/overview/rate-limits/document-management-rate-limits/).
+# Keys use the `bim360/docs/v1` path with ids replaced by `{id}`.
+_DOCS_ENDPOINT_LIMITS: dict[tuple[str, str], int] = {
+    ("POST", "/projects/{id}/versions/{id}/exports"): 100,
+    ("GET", "/projects/{id}/versions/{id}/exports/{id}"): 1000,
+    ("GET", "/projects/{id}/folders/{id}/permissions"): 100,
+    ("POST", "/projects/{id}/folders/{id}/permissions:batch-create"): 50,
+    ("POST", "/projects/{id}/folders/{id}/permissions:batch-update"): 50,
+    ("POST", "/projects/{id}/folders/{id}/permissions:batch-delete"): 50,
+    ("POST", "/projects/{id}/versions:batch-get"): 100,
+    ("GET", "/projects/{id}/folders/{id}/custom-attribute-definitions"): 100,
+    ("POST", "/projects/{id}/versions/{id}/custom-attributes:batch-update"): 50,
+    ("POST", "/projects/{id}/folders/{id}/custom-attribute-definitions"): 50,
+    ("GET", "/projects/{id}/naming-standards/{id}"): 100,
+}
+_DOCS_DEFAULT_LIMIT = 50
+_DOCS_ID_PARENTS = frozenset({"projects", "folders", "versions", "exports", "naming-standards"})
+
+_READ_METHODS = frozenset({"GET", "HEAD"})
+
+
+def _rate_limit_for(method: str, url: str) -> "tuple[tuple[str, str], int] | None":
+    """Map a request to `(bucket_key, published_limit_per_minute)`, or None for
+    endpoints we don't pace (auth, signed S3 URLs, unknown APIs).
+
+    Data Management and BIM 360 Docs are limited per endpoint; every other APS
+    service publishes one limit for a whole endpoint *group*, so all of the
+    group's requests share one bucket (key `("*", "<group>")`). Published limits:
+    Hub Admin `construction/admin` 600 GET / 100 write, `hq` 100 combined;
+    Issues 500; Reviews 200 GET / 100 POST; RFIs 100; Submittals 600; Data
+    Connector 60; OSS 1000 overall."""
+    method = method.upper()
+    dm = _dm_endpoint_key(method, url)
+    if dm is not None:
+        return dm, _DM_ENDPOINT_LIMITS.get(dm, _DM_DEFAULT_LIMIT)
+    parts = urllib.parse.urlsplit(url)
+    if parts.hostname != _API_HOST:
+        return None
+    path = parts.path
+    if path.startswith("/bim360/docs/v1/"):
+        out: list[str] = []
+        prev = ""
+        for seg in path[len("/bim360/docs/v1"):].strip("/").split("/"):
+            out.append("{id}" if prev in _DOCS_ID_PARENTS else seg)
+            prev = seg
+        key = (method, "/docs/" + "/".join(out))
+        return key, _DOCS_ENDPOINT_LIMITS.get((method, "/" + "/".join(out)), _DOCS_DEFAULT_LIMIT)
+    read = method in _READ_METHODS
+    if path.startswith("/construction/admin/"):
+        return (("*", "admin-read"), 600) if read else (("*", "admin-write"), 100)
+    if path.startswith("/hq/"):
+        return ("*", "hq"), 100
+    if path.startswith("/construction/issues/"):
+        return ("*", "issues"), 500
+    if path.startswith("/construction/reviews/"):
+        return (("*", "reviews-read"), 200) if read else (("*", "reviews-write"), 100)
+    if path.startswith("/construction/rfis/"):
+        return ("*", "rfis"), 100
+    if path.startswith("/construction/submittals/"):
+        return ("*", "submittals"), 600
+    if path.startswith("/data-connector/"):
+        return ("*", "data-connector"), 60
+    if path.startswith("/oss/"):
+        return ("*", "oss"), 1000
+    return None
+
+
 class _TokenBucket:
     """Token bucket that lets waiters *reserve* a token (balance may go negative)
     and sleep for exactly as long as their reservation is in the future, so N
@@ -783,10 +852,13 @@ class _TokenBucket:
 _rate_buckets: dict[tuple[str, str], _TokenBucket] = {}
 
 
-def _bucket_for(key: tuple[str, str]) -> _TokenBucket:
+def _bucket_for(key: tuple[str, str], limit: "int | None" = None) -> _TokenBucket:
+    """The shared bucket for `key`; `limit` (requests/minute) defaults to the
+    Data Management table, for callers that pass a DM endpoint key."""
     bucket = _rate_buckets.get(key)
     if bucket is None:
-        limit = _DM_ENDPOINT_LIMITS.get(key, _DM_DEFAULT_LIMIT)
+        if limit is None:
+            limit = _DM_ENDPOINT_LIMITS.get(key, _DM_DEFAULT_LIMIT)
         bucket = _rate_buckets[key] = _TokenBucket(limit * _RATE_LIMIT_HEADROOM)
     return bucket
 
@@ -795,10 +867,10 @@ async def _pace_request(request: httpx.Request) -> None:
     """httpx `request` event hook: wait for the endpoint's token before sending."""
     if not _RATE_LIMITING_ENABLED:
         return
-    key = _dm_endpoint_key(request.method, str(request.url))
-    if key is None:
+    rl = _rate_limit_for(request.method, str(request.url))
+    if rl is None:
         return
-    wait = _bucket_for(key).reserve()
+    wait = _bucket_for(*rl).reserve()
     if wait > 0:
         await asyncio.sleep(wait)
 
@@ -808,11 +880,11 @@ async def _note_rate_limited(response: httpx.Response) -> None:
     Retry-After period so concurrent callers back off together."""
     if response.status_code != 429 or not _RATE_LIMITING_ENABLED:
         return
-    key = _dm_endpoint_key(response.request.method, str(response.request.url))
-    if key is None:
+    rl = _rate_limit_for(response.request.method, str(response.request.url))
+    if rl is None:
         return
     wait = _safe_int(response.headers.get("Retry-After")) or 10
-    _bucket_for(key).penalize(min(wait, _RETRY_AFTER_CAP))
+    _bucket_for(*rl).penalize(min(wait, _RETRY_AFTER_CAP))
 
 
 _API_HOST = urllib.parse.urlsplit(APS_BASE).hostname
@@ -1142,6 +1214,7 @@ async def _request_with_retry(
     *,
     max_retries: int = 3,
     on_unauthorized=None,
+    raise_on_exhausted: bool = True,
     **kwargs,
 ) -> httpx.Response:
     """Issue an HTTP request, retrying 429s (honouring `Retry-After`) and transient 503s.
@@ -1160,6 +1233,11 @@ async def _request_with_retry(
     dict in place — then the request is retried with the updated credentials. This
     lets a long bulk batch outlive a token. Without the callback, a 401 is returned
     unchanged (existing behaviour).
+
+    `raise_on_exhausted=False` returns the final 429 response instead of raising,
+    for bulk tools that record each row's outcome rather than aborting the batch.
+    A `Retry-After` longer than `_RETRY_AFTER_CAP` is never retried early (APS
+    asks callers to wait the full period): the call gives up straight away.
     """
     refreshed = False
     for attempt in range(max_retries + 1):
@@ -1175,13 +1253,15 @@ async def _request_with_retry(
             continue
         if r.status_code != 429:
             return r
-        if attempt == max_retries:
-            raise APSQuotaError(_quota_message(r), _safe_int(r.headers.get("Retry-After")))
         # Rate limited → wait the full period APS asks for, then retry.
         wait = _safe_int(r.headers.get("Retry-After"))
         if wait is None:
             wait = min(5 * 2 ** attempt, 30)
-        await asyncio.sleep(min(max(wait, 0), _RETRY_AFTER_CAP))
+        if attempt == max_retries or wait > _RETRY_AFTER_CAP:
+            if not raise_on_exhausted:
+                return r
+            raise APSQuotaError(_quota_message(r), _safe_int(r.headers.get("Retry-After")))
+        await asyncio.sleep(max(wait, 0))
     return r  # unreachable; keeps type-checkers happy
 
 
@@ -2626,16 +2706,23 @@ def _fmt_item(i: dict) -> dict:
 
 async def _get_folder_perms(
     client: httpx.AsyncClient, project_id: str, folder_id: str, hdrs: dict
-) -> list[dict]:
+) -> "tuple[list[dict], dict | None]":
+    """A folder's permission entries, plus an error dict when they couldn't be read.
+
+    The endpoint allows only 100 requests/minute, so a wide tree can hit a 429;
+    it is retried, and a failure is reported rather than read as "no permissions"
+    (an empty list would make the matrix silently show the folder as unrestricted).
+    """
     bare_project_id = _to_bare_id(project_id)
-    r = await client.get(
+    r = await _request_with_retry(
+        client, "get",
         f"{APS_BASE}/bim360/docs/v1/projects/{bare_project_id}/folders/{folder_id}/permissions",
-        headers=hdrs,
+        headers=hdrs, raise_on_exhausted=False,
     )
     if not r.is_success:
-        return []
+        return [], {"status": r.status_code, "response": _error_body(r)}
     data = r.json()
-    return data if isinstance(data, list) else data.get("data", [])
+    return (data if isinstance(data, list) else data.get("data", [])), None
 
 
 async def _walk_folder_tree(
@@ -2655,8 +2742,11 @@ async def _walk_folder_tree(
     if sem is None:
         sem = asyncio.Semaphore(_WALK_CONCURRENCY)
     async with sem:
-        perms = await _get_folder_perms(client, project_id, folder_id, hdrs)
-    results = [{"folder_id": folder_id, "folder_path": folder_path, "permissions": perms}]
+        perms, err = await _get_folder_perms(client, project_id, folder_id, hdrs)
+    entry = {"folder_id": folder_id, "folder_path": folder_path, "permissions": perms}
+    if err is not None:
+        entry["permissions_error"] = err
+    results = [entry]
 
     if depth >= max_depth:
         return results
@@ -6986,7 +7076,14 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                 "subject_type", "permission_level", "actions", "inherit_actions",
             ]
 
-            return [TextContent(type="text", text=json.dumps({
+            # Folders whose permissions couldn't be read (e.g. a 429 that outlasted the
+            # retries): their matrix cells are blank because the data is missing, not
+            # because nobody has access — list them so the gap isn't mistaken for one.
+            perm_errors = [
+                {"folder_path": fd["folder_path"], "folder_id": fd["folder_id"], **fd["permissions_error"]}
+                for fd in folder_data if "permissions_error" in fd
+            ]
+            out = {
                 "project": resolved_name,
                 "folder_root": folder_path,
                 "subjects": [subject_meta[s] for s in subject_order],
@@ -6994,7 +7091,14 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                 "matrix": matrix,
                 "flat_columns": flat_columns,
                 "flat_rows": flat_rows,
-            }, indent=2))]
+            }
+            if perm_errors:
+                out["permission_errors"] = perm_errors
+                out["warning"] = (
+                    f"Permissions could not be read for {len(perm_errors)} folder(s); "
+                    "their matrix rows are incomplete. Re-run later to fill them in."
+                )
+            return [TextContent(type="text", text=json.dumps(out, indent=2))]
 
         if name == "create_role_data_export":
             hub_id, project_id, resolved_name = await _resolve_project_arg(client, token, arguments)
@@ -7145,7 +7249,9 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                     url = f"{APS_BASE}/bim360/docs/v1/projects/{bare_pid}/folders/{fid}/permissions:batch-create"
                     payload = [{"subjectId": sid, "subjectType": stype, "actions": actions}]
 
-                r = await client.post(url, headers=hdrs, json=payload)
+                r = await _request_with_retry(
+                    client, "post", url, headers=hdrs, json=payload, raise_on_exhausted=False,
+                )
                 if r.is_success:
                     applied.append({
                         "folder_id": fid, "subject_id": sid,
@@ -7261,10 +7367,12 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                                 entry["roleIds"] = role_ids
                             users_payload.append(entry)
                         api_calls_made_flag[0] = True
-                        r = await client.post(
+                        r = await _request_with_retry(
+                            client, "post",
                             f"{APS_BASE}/construction/admin/v2/projects/{bare_pid}/users:import",
                             headers=hdrs,
                             json={"users": users_payload, "suppressAdministrativeEmails": False},
+                            raise_on_exhausted=False,
                         )
                         if r.is_success:
                             submitted.extend(batch)
@@ -7495,10 +7603,12 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                         continue
 
                     api_calls_made = True
-                    r = await client.patch(
+                    r = await _request_with_retry(
+                        client, "patch",
                         f"{APS_BASE}/construction/admin/v1/projects/{bare_pid}/users/{user_id}",
                         headers=hdrs,
                         json={"roleIds": role_ids, "products": DEFAULT_PRODUCTS},
+                        raise_on_exhausted=False,
                     )
                     if r.is_success:
                         results.append({
@@ -7598,9 +7708,11 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                         })
                         continue
 
-                    r = await client.delete(
+                    r = await _request_with_retry(
+                        client, "delete",
                         f"{APS_BASE}/construction/admin/v1/projects/{bare_pid}/users/{user_id}",
                         headers=hdrs,
+                        raise_on_exhausted=False,
                     )
                     if r.is_success or r.status_code == 204:
                         results.append({
@@ -7854,10 +7966,12 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                 batches = [to_add[i:i + BATCH] for i in range(0, len(to_add), BATCH)]
 
                 async def _import_users_batch(batch):
-                    r = await client.post(
+                    r = await _request_with_retry(
+                        client, "post",
                         f"{APS_BASE}/hq/v1/accounts/{account_id}/users/import",
                         headers={**auth_headers(app_token), "Content-Type": "application/json"},
                         json=batch,
+                        raise_on_exhausted=False,
                     )
                     return batch, r
 
@@ -7937,10 +8051,12 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                 batches = [to_add[i:i + BATCH] for i in range(0, len(to_add), BATCH)]
 
                 async def _import_companies_batch(batch):
-                    r = await client.post(
+                    r = await _request_with_retry(
+                        client, "post",
                         f"{APS_BASE}/hq/v1/accounts/{account_id}/companies/import",
                         headers={**auth_headers(app_token), "Content-Type": "application/json"},
                         json=batch,
+                        raise_on_exhausted=False,
                     )
                     return batch, r
 
@@ -8010,10 +8126,12 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
             api_calls_made = False
             if not dry_run and targets:
                 async def _deactivate_user(email, uid):
-                    r = await client.patch(
+                    r = await _request_with_retry(
+                        client, "patch",
                         f"{APS_BASE}/hq/v1/accounts/{account_id}/users/{uid}",
                         headers={**auth_headers(app_token), "Content-Type": "application/json"},
                         json={"status": "inactive"},
+                        raise_on_exhausted=False,
                     )
                     return email, r
 
@@ -8074,10 +8192,12 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
             api_calls_made = False
             if not dry_run and targets:
                 async def _deactivate_company(cname, cid):
-                    r = await client.patch(
+                    r = await _request_with_retry(
+                        client, "patch",
                         f"{APS_BASE}/hq/v1/accounts/{account_id}/companies/{cid}",
                         headers={**auth_headers(app_token), "Content-Type": "application/json"},
                         json={"status": "inactive"},
+                        raise_on_exhausted=False,
                     )
                     return cname, r
 
@@ -8950,7 +9070,10 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
                     if "error" in p:
                         return {"name": p["name"], "action": "error", "message": p["error"]}
                     try:
-                        resp = await client.post(url, headers=wf_hdrs, json=p["payload"])
+                        resp = await _request_with_retry(
+                            client, "post", url, headers=wf_hdrs, json=p["payload"],
+                            raise_on_exhausted=False,
+                        )
                     except Exception as e:  # noqa: BLE001
                         if not continue_on_error:
                             raise
