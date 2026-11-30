@@ -30,6 +30,12 @@ def _result(n, status="approved", label="Approved"):
         "itemUrn": f"urn:adsk.wipprod:dm.lineage:item-{n}",
         "name": f"DRW-{n}.pdf", "title": "Ground floor", "number": "",
         "revisionNumber": 2, "processState": "PROCESSING_COMPLETE",
+        # Shape seen live: an attribute-only edit moves lastModifiedTime past createTime,
+        # and a system action leaves the user fields as "" rather than omitting them.
+        "createTime": "2026-09-25T08:00:00+0000", "createUserId": "USER1",
+        "createUserName": "Test User",
+        "lastModifiedTime": "2026-11-30T10:00:00+0000", "lastModifiedUserId": "",
+        "lastModifiedUserName": "",
         "approvalStatus": {"label": label, "value": status},
         "customAttributes": [{"id": 1, "type": "array", "name": "Status", "value": "A2"}],
     }
@@ -76,6 +82,10 @@ async def test_folder_files_are_batched_in_50s_and_flattened():
     assert row["version_number"] == 3
     assert row["custom_attributes"] == {"Status": "A2"}
     assert row["path"].startswith("Docs/DRW-")
+    assert row["created"] == "2026-09-25T08:00:00+0000"
+    assert row["created_by"] == "Test User"
+    assert row["last_modified"] == "2026-11-30T10:00:00+0000"
+    assert row["last_modified_by"] is None  # "" (system action) -> None
 
 
 @respx.mock
@@ -145,6 +155,9 @@ async def test_whole_project_large_run_writes_csv():
     assert len(rows) == 250
     assert rows[1]["attr:Status"] == "A2"
     assert rows[1]["path"].startswith("Docs/DRW-")
+    assert rows[1]["created"] == "2026-09-25T08:00:00+0000"
+    assert rows[1]["created_by"] == "Test User"
+    assert rows[1]["last_modified_by"] == ""
 
 
 @respx.mock
