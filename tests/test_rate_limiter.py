@@ -72,6 +72,43 @@ def test_dm_endpoint_key_ignores_non_data_management(url):
     assert aps_mcp._dm_endpoint_key("GET", url) is None
 
 
+@pytest.mark.parametrize("method,url,key,limit", [
+    # Data Management keeps its per-endpoint key and table limit.
+    ("GET", CONTENTS_URL, ("GET", "/projects/{id}/folders/{id}/contents"), 300),
+    # BIM 360 Docs: per endpoint, ids normalised.
+    ("GET", f"{BASE}/bim360/docs/v1/projects/abc/folders/{FOLDER}/permissions",
+     ("GET", "/docs/projects/{id}/folders/{id}/permissions"), 100),
+    ("POST", f"{BASE}/bim360/docs/v1/projects/abc/folders/{FOLDER}/permissions:batch-create",
+     ("POST", "/docs/projects/{id}/folders/{id}/permissions:batch-create"), 50),
+    ("POST", f"{BASE}/bim360/docs/v1/projects/abc/versions:batch-get",
+     ("POST", "/docs/projects/{id}/versions:batch-get"), 100),
+    ("GET", f"{BASE}/bim360/docs/v1/projects/abc/folders/{FOLDER}/custom-attribute-definitions",
+     ("GET", "/docs/projects/{id}/folders/{id}/custom-attribute-definitions"), 100),
+    # Group-limited services share one bucket per group.
+    ("GET", f"{BASE}/construction/admin/v1/projects/abc/users", ("*", "admin-read"), 600),
+    ("PATCH", f"{BASE}/construction/admin/v1/projects/abc/users/u1", ("*", "admin-write"), 100),
+    ("POST", f"{BASE}/construction/admin/v2/projects/abc/users:import", ("*", "admin-write"), 100),
+    ("PATCH", f"{BASE}/hq/v1/accounts/acc/users/u1", ("*", "hq"), 100),
+    ("GET", f"{BASE}/construction/issues/v1/projects/abc/issues", ("*", "issues"), 500),
+    ("GET", f"{BASE}/construction/reviews/v1/projects/abc/workflows", ("*", "reviews-read"), 200),
+    ("POST", f"{BASE}/construction/reviews/v1/projects/abc/reviews", ("*", "reviews-write"), 100),
+    ("POST", f"{BASE}/construction/rfis/v3/projects/abc/search:rfis", ("*", "rfis"), 100),
+    ("GET", f"{BASE}/construction/submittals/v2/projects/abc/items", ("*", "submittals"), 600),
+    ("GET", f"{BASE}/data-connector/v1/accounts/acc/jobs/j1", ("*", "data-connector"), 60),
+    ("GET", f"{BASE}/oss/v2/buckets/b/objects/o/signeds3download", ("*", "oss"), 1000),
+])
+def test_rate_limit_for_maps_every_service_to_its_published_limit(method, url, key, limit):
+    assert aps_mcp._rate_limit_for(method, url) == (key, limit)
+
+
+@pytest.mark.parametrize("url", [
+    f"{BASE}/authentication/v2/token",
+    "https://example-bucket.s3.amazonaws.com/extract.zip",
+])
+def test_rate_limit_for_skips_unpaced_endpoints(url):
+    assert aps_mcp._rate_limit_for("GET", url) is None
+
+
 def test_bucket_for_uses_published_limits_with_headroom(pacing_on, monkeypatch):
     monkeypatch.setattr(aps_mcp, "_RATE_LIMIT_HEADROOM", 0.8)
     contents = aps_mcp._bucket_for(("GET", "/projects/{id}/folders/{id}/contents"))
@@ -143,16 +180,38 @@ async def test_request_hook_paces_data_management_calls(pacing_on, clock):
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_request_hook_leaves_other_apis_alone(pacing_on, clock):
-    url = f"{BASE}/construction/admin/v1/projects/abc/users"
-    respx.get(url).mock(return_value=httpx.Response(200, json={"results": []}))
+async def test_request_hook_leaves_unpaced_hosts_alone(pacing_on, clock):
+    """Auth and foreign hosts (pre-signed S3 URLs) have no published APS limit."""
+    s3 = "https://example-bucket.s3.amazonaws.com/extract.zip"
+    token = f"{BASE}/authentication/v2/token"
+    respx.get(s3).mock(return_value=httpx.Response(200, content=b"x"))
+    respx.post(token).mock(return_value=httpx.Response(200, json={}))
     sleep = AsyncMock()
     with patch("aps_mcp.asyncio.sleep", sleep):
         async with aps_mcp._make_client() as client:
             for _ in range(20):
-                await client.get(url)
+                await client.get(s3)
+                await client.post(token)
     sleep.assert_not_awaited()
     assert aps_mcp._rate_buckets == {}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_hook_paces_group_limited_apis(pacing_on, clock):
+    """`hq` publishes ONE 100 rpm limit for all its endpoints: different hq URLs
+    draw from the same bucket, and a 429 on one blocks the others."""
+    users = f"{BASE}/hq/v1/accounts/acc1/users"
+    companies = f"{BASE}/hq/v1/accounts/acc1/companies"
+    respx.get(users).mock(return_value=httpx.Response(200, json=[]))
+    respx.get(companies).mock(return_value=httpx.Response(
+        429, json={"developerMessage": "Quota limit exceeded."}, headers={"Retry-After": "20"}))
+    async with aps_mcp._make_client() as client:
+        await client.get(users)
+        await client.get(companies)
+    bucket = aps_mcp._rate_buckets[("*", "hq")]
+    assert bucket.rate == pytest.approx(100 / 60)
+    assert bucket.reserve() == pytest.approx(20.0)
 
 
 @pytest.mark.asyncio
@@ -243,3 +302,43 @@ async def test_walk_project_files_bounds_in_flight_listings(monkeypatch):
 
     assert len(files) == 12
     assert peak[0] <= 3
+
+
+# ---------------------------------------------------------------------------
+# Permission walk: a throttled folder is retried, and never reported as "no access"
+# ---------------------------------------------------------------------------
+
+PERMS_URL_RE = r".*/bim360/docs/v1/projects/[^/]+/folders/[^/]+/permissions$"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_folder_perms_retries_429_then_succeeds():
+    route = respx.get(url__regex=PERMS_URL_RE)
+    route.side_effect = [
+        httpx.Response(429, json={"developerMessage": "Quota limit exceeded."},
+                       headers={"Retry-After": "3"}),
+        httpx.Response(200, json=[{"subjectId": "r1", "subjectType": "ROLE", "actions": ["VIEW"]}]),
+    ]
+    with patch("aps_mcp.asyncio.sleep", AsyncMock()):
+        async with httpx.AsyncClient() as client:
+            perms, err = await aps_mcp._get_folder_perms(client, PROJECT_ID, FOLDER, {})
+    assert err is None
+    assert perms[0]["subjectId"] == "r1"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_walk_folder_tree_flags_unreadable_permissions():
+    """A 429 that outlasts the retries is surfaced on the folder entry, instead of
+    an empty permission list that reads as 'nobody has access'."""
+    respx.get(url__regex=PERMS_URL_RE).mock(return_value=httpx.Response(
+        429, json={"developerMessage": "Quota limit exceeded."}, headers={"Retry-After": "3"}))
+    with patch("aps_mcp.asyncio.sleep", AsyncMock()):
+        async with httpx.AsyncClient() as client:
+            rows = await aps_mcp._walk_folder_tree(
+                client, PROJECT_ID, "bare", FOLDER, "Project Files", {}, max_depth=0,
+            )
+    assert rows[0]["permissions"] == []
+    assert rows[0]["permissions_error"]["status"] == 429
