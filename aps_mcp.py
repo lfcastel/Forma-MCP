@@ -1892,7 +1892,7 @@ _ATTR_CSV_THRESHOLD = 200     # output "auto" switches to a CSV file above this 
 _ATTR_BASE_COLUMNS = (
     "path", "name", "item_id", "version_urn", "version_number", "revision_number",
     "approval_status", "approval_status_value", "title", "number", "process_state",
-    "last_modified", "last_modified_by",
+    "created", "created_by", "last_modified", "last_modified_by",
 )
 
 
@@ -1948,8 +1948,13 @@ def _fmt_version_attrs(r: dict) -> dict:
         "title": r.get("title") or None,
         "number": r.get("number") or None,
         "process_state": r.get("processState"),
+        # created = when this version was added ("Version added at" in the Files log);
+        # last_modified also moves on attribute-only edits (e.g. a status change).
+        # The API sends "" as the user name for system actions -> None.
+        "created": r.get("createTime"),
+        "created_by": r.get("createUserName") or None,
         "last_modified": r.get("lastModifiedTime"),
-        "last_modified_by": r.get("lastModifiedUserName"),
+        "last_modified_by": r.get("lastModifiedUserName") or None,
         "custom_attributes": {
             ca.get("name"): ca.get("value") for ca in (r.get("customAttributes") or [])
             if ca.get("name") is not None
@@ -4384,7 +4389,9 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Read ACC Docs file metadata that the Data Management listing doesn't carry: "
                 "revision number, review/approval status (label + value), title, number, "
-                "process state and every CUSTOM ATTRIBUTE that holds a value (e.g. status "
+                "process state, created at/by (when the version was added) and last modified at/by "
+                "(also moved by attribute-only edits such as a status change; empty user = system "
+                "action) and every CUSTOM ATTRIBUTE that holds a value (e.g. status "
                 "codes like S0/A2, naming-convention fields, description) as a {name: value} "
                 "map. Pick files by 'folder_path' (optionally 'recursive', filter with "
                 "'name_contains'), by 'item_ids' (latest version) and/or by exact "
