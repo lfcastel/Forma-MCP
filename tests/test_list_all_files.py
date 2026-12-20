@@ -151,8 +151,13 @@ async def test_find_files_filters_after_refactor():
     ).mock(return_value=httpx.Response(200, json=TOP_FOLDERS))
     _contents(respx, F_TOP, TOP_CONTENTS)
     _contents(respx, SUB_ID, SUB_CONTENTS)
+    # No data:search scope on the login: the search 403s and find_files walks instead.
+    respx.get(f"{BASE}/data/v1/projects/{PROJECT_ID}/folders/{F_TOP}/search").mock(
+        return_value=httpx.Response(403, json={}))
 
     data = _parse(await _call("find_files", {"project_name": PROJECT_NAME, "query": "dwg"}))
 
+    assert data["method"] == "walk"
+    assert data["fallback_reason"] == "search_http_403"
     assert data["result_count"] == 1
     assert data["files"][0]["name"] == "b.dwg"

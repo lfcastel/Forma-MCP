@@ -34,11 +34,16 @@ APS_BASE = "https://developer.api.autodesk.com"
 # APS_CALLBACK_PORT (and register http://localhost:<port>/oauth/callback) if 8080 is taken.
 CALLBACK_PORT = int(os.environ.get("APS_CALLBACK_PORT", "8080"))
 REDIRECT_URI = f"http://localhost:{CALLBACK_PORT}/oauth/callback"
-SCOPES = "data:read data:write data:create account:read account:write"
+# `data:search` enables the recursive Data Management folder search used by `find_files`.
+# It was added after the other scopes: a refresh token granted without it is refreshed
+# with the scopes minus `data:search` (see `_refresh_tokens`), so nobody is forced to log
+# in again; `find_files` then falls back to walking the folders until the next login.
+SEARCH_SCOPE = "data:search"
+SCOPES = "data:read data:write data:create data:search account:read account:write"
 # Read-only mode (`FORMA_MCP_READ_ONLY=1` / `forma-mcp --read-only`): the tokens are
 # requested with read scopes only, so APS itself rejects any write (403) whatever tool
 # is called. A safety net for testers, not access control — the user can drop the flag.
-READ_ONLY_SCOPES = "data:read account:read"
+READ_ONLY_SCOPES = "data:read data:search account:read"
 APP_SCOPES = "account:read account:write"
 READ_ONLY_APP_SCOPES = "account:read"
 
@@ -429,22 +434,35 @@ async def _exchange_code(code: str, code_verifier: str) -> dict:
         return res.json()
 
 
+def _without_search_scope(scopes: str) -> str:
+    return " ".join(s for s in scopes.split() if s != SEARCH_SCOPE)
+
+
 async def _refresh_tokens(refresh_token: str) -> dict:
     creds = _get_basic_auth_header()
+    scopes = _user_scopes()
     async with httpx.AsyncClient() as client:
-        res = await client.post(
-            f"{APS_BASE}/authentication/v2/token",
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Authorization": f"Basic {creds}",
-            },
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                # Re-request the session's scopes so a refreshed token never widens.
-                "scope": _user_scopes(),
-            },
-        )
+        async def _post(scope: str) -> httpx.Response:
+            return await client.post(
+                f"{APS_BASE}/authentication/v2/token",
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Authorization": f"Basic {creds}",
+                },
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    # Re-request the session's scopes so a refreshed token never widens.
+                    "scope": scope,
+                },
+            )
+
+        res = await _post(scopes)
+        if res.status_code == 400 and SEARCH_SCOPE in scopes.split():
+            # A refresh token from a login made before `data:search` was requested can't
+            # be refreshed with a wider scope: retry without it rather than forcing a new
+            # browser login (`find_files` falls back to the folder walk without it).
+            res = await _post(_without_search_scope(scopes))
         res.raise_for_status()
         return res.json()
 
@@ -1123,6 +1141,184 @@ async def _walk_project_files(
     await asyncio.gather(*[
         walk(f["id"], _folder_name(f["attributes"]), 0) for f in start_folders
     ])
+    results.sort(key=lambda x: x.get("last_modified") or "", reverse=True)
+    return results
+
+
+# Folder search (`GET folders/{id}/search`) serves page numbers 0-49 only: a search with
+# more results than that is cut off, and `find_files` then walks the folders instead.
+_SEARCH_MAX_PAGES = 50
+# How far up `_search_folder_paths` climbs from a hit's folder looking for a start folder.
+_SEARCH_PATH_MAX_DEPTH = 25
+
+
+class _SearchUnavailable(Exception):
+    """The folder search can't answer this query; the caller walks the folders instead.
+    `reason` says why (no `data:search` scope, results cut off, ...)."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _search_case_variants(query: str) -> list[str]:
+    """Spellings of `query` to OR together in a `-contains` filter. Data Management
+    filters are case-sensitive, so the common casings are sent and the hits are then
+    matched case-insensitively on our side; a mixed-case file name the variants miss is
+    the one known gap of the search compared with the walk."""
+    variants: list[str] = []
+    for v in (query, query.lower(), query.upper(), query.capitalize(), query.title()):
+        if v and v not in variants:
+            variants.append(v)
+    return variants
+
+
+async def _search_folder(
+    client: httpx.AsyncClient,
+    project_id: str,
+    folder_id: str,
+    headers: dict,
+    query: str,
+) -> tuple[list, dict]:
+    """Search one folder and all its subfolders server-side for files whose name contains
+    `query`. Returns (tip versions, {item_id: item}) across every page. Raises
+    `_SearchUnavailable` when the endpoint refuses (e.g. 403 without the `data:search`
+    scope) or the results run past the last servable page."""
+    url = f"{APS_BASE}/data/v1/projects/{project_id}/folders/{folder_id}/search"
+    params: dict | None = {
+        "filter[attributes.name]-contains": ",".join(_search_case_variants(query)),
+    }
+    versions: list = []
+    items: dict = {}
+    pages = 0
+    while url:
+        if pages >= _SEARCH_MAX_PAGES:
+            raise _SearchUnavailable("too_many_results")
+        res = await _request_with_retry(client, "get", url, headers=headers, params=params)
+        if not res.is_success:
+            raise _SearchUnavailable(f"search_http_{res.status_code}")
+        body = res.json()
+        versions.extend(body.get("data") or [])
+        for inc in body.get("included") or []:
+            if inc.get("type") == "items" and inc.get("id"):
+                items[inc["id"]] = inc
+        pages += 1
+        nxt = (body.get("links") or {}).get("next")
+        url = nxt.get("href") if isinstance(nxt, dict) else (nxt if isinstance(nxt, str) else None)
+        params = None  # the `next` href already carries the filter and page number
+    return versions, items
+
+
+def _parent_id(resource: dict) -> str | None:
+    return (((resource.get("relationships") or {}).get("parent") or {}).get("data") or {}).get("id")
+
+
+async def _search_folder_paths(
+    client: httpx.AsyncClient,
+    project_id: str,
+    headers: dict,
+    folder_ids: set,
+    start_labels: dict,
+) -> dict:
+    """Map each folder id in `folder_ids` to its display path, climbing parent links
+    (one folder GET per distinct ancestor, cached) until a start folder from
+    `start_labels` ({folder_id: label}) is reached. A folder whose chain can't be read
+    gets a best-effort partial path."""
+    info: dict = {}  # folder_id -> (name, parent_id), or None when unreadable
+    sem = asyncio.Semaphore(_WALK_CONCURRENCY)
+
+    async def fetch(fid: str):
+        async with sem:
+            res = await _request_with_retry(
+                client, "get", f"{APS_BASE}/data/v1/projects/{project_id}/folders/{fid}",
+                headers=headers,
+            )
+        if not res.is_success:
+            info[fid] = None
+            return
+        data = res.json().get("data") or {}
+        info[fid] = (_folder_name(data.get("attributes") or {}), _parent_id(data))
+
+    frontier = {f for f in folder_ids if f not in start_labels}
+    for _ in range(_SEARCH_PATH_MAX_DEPTH):
+        todo = [f for f in frontier if f not in info]
+        if not todo:
+            break
+        await asyncio.gather(*[fetch(f) for f in todo])
+        frontier = {
+            info[f][1] for f in todo
+            if info[f] and info[f][1] and info[f][1] not in start_labels
+        }
+
+    def path_of(fid: str) -> str:
+        parts: list[str] = []
+        cur = fid
+        for _ in range(_SEARCH_PATH_MAX_DEPTH + 1):
+            if cur in start_labels:
+                parts.append(start_labels[cur])
+                break
+            node = info.get(cur)
+            if not node:
+                break
+            parts.append(node[0])
+            cur = node[1]
+            if not cur:
+                break
+        return "/".join(reversed(parts))
+
+    return {fid: path_of(fid) for fid in folder_ids}
+
+
+async def _search_project_files(
+    client: httpx.AsyncClient,
+    project_id: str,
+    headers: dict,
+    start_folders: list,
+    query: str,
+    include_paths: bool = True,
+) -> list[dict]:
+    """`find_files` via the server-side folder search: one search per start folder, hits
+    re-matched case-insensitively, rows shaped like `_walk_project_files`' (newest first).
+    Raises `_SearchUnavailable` so the caller can fall back to the walk."""
+    if "," in query:
+        raise _SearchUnavailable("query_contains_comma")  # commas separate filter values
+    found = await asyncio.gather(*[
+        _search_folder(client, project_id, f["id"], headers, query) for f in start_folders
+    ])
+    q = query.lower()
+    rows: dict = {}
+    parents: dict = {}
+    for versions, items in found:
+        for v in versions:
+            item_id = (((v.get("relationships") or {}).get("item") or {}).get("data") or {}).get("id")
+            if not item_id or item_id in rows:
+                continue
+            item = items.get(item_id) or {}
+            ia = item.get("attributes") or {}
+            va = v.get("attributes") or {}
+            name = ia.get("displayName") or va.get("name") or va.get("displayName") or ""
+            if q not in name.lower():
+                continue
+            rows[item_id] = {
+                "name": name,
+                "path": name,
+                "id": item_id,
+                "last_modified": ia.get("lastModifiedTime") or va.get("lastModifiedTime"),
+                "modified_by": ia.get("lastModifiedUserName") or va.get("lastModifiedUserName"),
+            }
+            parent = _parent_id(item)
+            if parent:
+                parents[item_id] = parent
+    if include_paths and parents:
+        start_labels = {f["id"]: _folder_name(f.get("attributes") or {}) for f in start_folders}
+        paths = await _search_folder_paths(
+            client, project_id, headers, set(parents.values()), start_labels
+        )
+        for item_id, parent in parents.items():
+            folder_path = paths.get(parent)
+            if folder_path:
+                rows[item_id]["path"] = f"{folder_path}/{rows[item_id]['name']}"
+    results = list(rows.values())
     results.sort(key=lambda x: x.get("last_modified") or "", reverse=True)
     return results
 
@@ -4295,7 +4491,11 @@ async def list_tools() -> list[Tool]:
             name="find_files",
             description=(
                 "Search for files by name (substring, case-insensitive) across a project. "
-                "Optionally limit to a folder_path. Useful when you don't know the folder."
+                "Optionally limit to a folder_path. Useful when you don't know the folder. "
+                "Uses the fast server-side folder search when the login has the data:search "
+                "scope and falls back to walking every folder otherwise (or when the search "
+                "would return more results than it can serve); the response's 'method' says "
+                "which ran."
             ),
             inputSchema={
                 "type": "object",
@@ -4304,6 +4504,8 @@ async def list_tools() -> list[Tool]:
                     "project_name": {"type": "string", "description": "Alias of 'project' (name only). Kept for backward compatibility."},
                     "query": {"type": "string", "description": "Filename substring"},
                     "folder_path": {"type": "string", "description": "Limit search to this folder (optional). Accepts a slash-separated path or a raw folder URN."},
+                    "method": {"type": "string", "enum": ["auto", "search", "walk"], "description": "auto (default): server-side search, falling back to the folder walk. search: search only (error instead of falling back). walk: always walk every folder (slow on big projects, but never misses an oddly-cased name)."},
+                    "include_paths": {"type": "boolean", "description": "Search method only: rebuild each hit's folder path (one folder lookup per distinct parent folder). Default true; false returns bare names, fastest."},
                     "hub_name": {"type": "string", "description": "Hub display name (partial match ok, e.g. 'My Company - EU Hub'). Use when multiple hubs share the same region."},
                     "region": {"type": "string", "description": "Hub region (e.g. EMEA, US). Defaults to EMEA."},
                 },
@@ -6514,15 +6716,40 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[TextContent]:
 
         if name == "find_files":
             hub_id, project_id, resolved_name = await _resolve_project_arg(client, token, arguments)
-            query = arguments["query"].lower()
+            raw_query = arguments["query"]
+            query = raw_query.lower()
+            method = arguments.get("method") or "auto"
+            if method not in ("auto", "search", "walk"):
+                raise ValueError("method must be 'auto', 'search' or 'walk'")
             start_folders = await _resolve_start_folders(
                 client, token, hdrs, hub_id, project_id, arguments.get("folder_path")
             )
-            results = await _walk_project_files(
-                client, project_id, hdrs, start_folders, predicate=lambda n: query in n
-            )
+            used, fallback_reason, results = "walk", None, None
+            if method != "walk":
+                try:
+                    results = await _search_project_files(
+                        client, project_id, hdrs, start_folders, raw_query,
+                        include_paths=arguments.get("include_paths", True),
+                    )
+                    used = "search"
+                except _SearchUnavailable as e:
+                    if method == "search":
+                        return [TextContent(type="text", text=json.dumps({
+                            "error": "search_unavailable", "reason": e.reason,
+                            "hint": (
+                                "search_http_403 usually means the login predates the "
+                                "data:search scope: run `forma-mcp auth logout` and log in "
+                                "again, or use method 'walk'."
+                            ),
+                        }, indent=2))]
+                    fallback_reason = e.reason
+            if results is None:
+                results = await _walk_project_files(
+                    client, project_id, hdrs, start_folders, predicate=lambda n: query in n
+                )
             return [TextContent(type="text", text=json.dumps({
-                "project": resolved_name, "query": query,
+                "project": resolved_name, "query": query, "method": used,
+                **({"fallback_reason": fallback_reason} if fallback_reason else {}),
                 "result_count": len(results), "files": results,
             }, indent=2))]
 

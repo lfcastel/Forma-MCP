@@ -48,7 +48,7 @@ def test_default_mode_requests_full_scopes():
 
 def test_read_only_login_requests_only_read_scopes(read_only):
     scope = _scope_in_auth_url()
-    assert scope == "data:read account:read"
+    assert scope == "data:read data:search account:read"
     assert "write" not in scope and "create" not in scope
 
 
@@ -99,7 +99,7 @@ async def test_read_only_refresh_uses_own_token_and_narrow_scope(fake_keyring, r
     assert await aps_mcp.get_access_token() == "at"
     form = _form(route.calls[0].request)
     assert form["refresh_token"] == "ro_rt"
-    assert form["scope"] == "data:read account:read"
+    assert form["scope"] == "data:read data:search account:read"
     assert fake_keyring.store[_key("refresh_token_readonly")] == "ro_rt2"
     assert fake_keyring.store[_key("refresh_token")] == "full_scope_rt"  # untouched
 
