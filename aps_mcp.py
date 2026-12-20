@@ -121,9 +121,10 @@ _WALK_CONCURRENCY = 8
 # Secrets live in the OS keychain via `keyring` (Windows Credential Manager / DPAPI,
 # macOS Keychain, Secret Service on Linux), keyed per APS client id. Only the refresh
 # token is persisted — the 1-hour access token stays in memory. Without a usable
-# keychain (headless Linux, or `FORMA_MCP_KEYRING=0`) the refresh token falls back to
-# `<data dir>/tokens.json`, written owner-only; the client secret never touches disk
-# and must then come from `APS_CLIENT_SECRET`.
+# keychain (headless Linux, or `FORMA_MCP_KEYRING=0`) keychain-only mode — the default —
+# keeps the refresh token in memory only and finds no client secret; opting out with
+# `FORMA_MCP_REQUIRE_KEYCHAIN=0` allows `APS_CLIENT_SECRET` and an owner-only
+# `<data dir>/tokens.json`. The client secret never touches disk.
 
 KEYRING_SERVICE = "forma-mcp"
 
@@ -183,28 +184,38 @@ def _kr_delete(key: str, client_id: str | None = None) -> bool:
 
 
 def _require_keychain() -> bool:
-    """`FORMA_MCP_REQUIRE_KEYCHAIN=1`: keychain-only mode for managed machines. The
-    `APS_CLIENT_SECRET` env var is ignored (so the secret can't sit in plaintext in an
-    MCP config file) and the refresh token is never written to a plaintext file."""
-    return os.environ.get("FORMA_MCP_REQUIRE_KEYCHAIN", "").strip().lower() in ("1", "true", "yes", "on")
+    """Keychain-only mode, on by default: the `APS_CLIENT_SECRET` env var is ignored (so
+    the secret can't sit in plaintext in an MCP config file) and the refresh token is
+    never written to a plaintext file. `FORMA_MCP_REQUIRE_KEYCHAIN=0` (or false/no/off)
+    opts out, for a machine with no usable OS keychain (headless Linux, a container)."""
+    value = os.environ.get("FORMA_MCP_REQUIRE_KEYCHAIN", "").strip().lower()
+    return value not in ("0", "false", "no", "off")
 
 
 def _client_secret() -> str:
     """`APS_CLIENT_SECRET` from the environment, else the keychain (`forma-mcp auth set-secret`).
-    In keychain-only mode (`FORMA_MCP_REQUIRE_KEYCHAIN=1`) the env var is ignored."""
+    In keychain-only mode (the default) the env var is ignored."""
     env = "" if _require_keychain() else os.environ.get("APS_CLIENT_SECRET")
     return env or _kr_get("client_secret") or ""
 
 
 def _env_secret_warning() -> str | None:
-    """A warning when the client secret comes from `APS_CLIENT_SECRET` although an OS
-    keychain is available — usually that means it sits in plaintext in an MCP config."""
-    if _require_keychain() or not os.environ.get("APS_CLIENT_SECRET") or not _keyring():
+    """A warning about `APS_CLIENT_SECRET`: in keychain-only mode (the default) it is set
+    but ignored; with the opt-out it is used although an OS keychain is available —
+    either way it usually sits in plaintext in an MCP config file."""
+    if not os.environ.get("APS_CLIENT_SECRET"):
+        return None
+    if _require_keychain():
+        return ("APS_CLIENT_SECRET is set but ignored: keychain-only mode is the default. "
+                "Store the secret with `forma-mcp auth set-secret` and remove it from the "
+                "config; only on a machine with no OS keychain set "
+                "FORMA_MCP_REQUIRE_KEYCHAIN=0 to use the env var.")
+    if not _keyring():
         return None
     return ("APS_CLIENT_SECRET is set in the environment (typically in plaintext in the MCP "
             "config file) although an OS keychain is available. Move it there with "
-            "`forma-mcp auth set-secret`, remove it from the config, and consider "
-            "FORMA_MCP_REQUIRE_KEYCHAIN=1 to forbid the env var.")
+            "`forma-mcp auth set-secret`, remove it from the config, and drop "
+            "FORMA_MCP_REQUIRE_KEYCHAIN=0 so the env var is refused again.")
 
 
 def _check_private_dir(path: str) -> None:
@@ -292,8 +303,9 @@ def _save_refresh_token(rt: str) -> None:
     if _require_keychain():
         # Keychain-only mode: keep the refresh token in memory for this process only;
         # the next process does a fresh browser login rather than touch disk.
-        print("[APS Auth] FORMA_MCP_REQUIRE_KEYCHAIN=1 but no OS keychain is usable; the "
-              "refresh token is kept in memory only.", file=sys.stderr, flush=True)
+        print("[APS Auth] Keychain-only mode but no OS keychain is usable; the refresh "
+              "token is kept in memory only (set FORMA_MCP_REQUIRE_KEYCHAIN=0 to allow an "
+              "owner-only tokens.json instead).", file=sys.stderr, flush=True)
         return
     os.makedirs(_data_dir(), mode=0o700, exist_ok=True)
     _write_private_file(_token_file(), json.dumps({"refresh_token": rt}, indent=2))
@@ -9472,7 +9484,7 @@ def _auth_cli(command: str, client_id: str) -> int:
         print(f"client id        : {client_id or 'MISSING (set APS_CLIENT_ID or pass --client-id)'}")
         print(f"client secret    : {secret_src}")
         print(f"refresh token    : {token_src}")
-        print(f"keychain-only    : {'on (FORMA_MCP_REQUIRE_KEYCHAIN)' if _require_keychain() else 'off'}")
+        print(f"keychain-only    : {'on (default)' if _require_keychain() else 'off (FORMA_MCP_REQUIRE_KEYCHAIN=0)'}")
         print(f"mode             : {'READ-ONLY' if _read_only() else 'read/write'} "
               f"(scopes: {_user_scopes()})")
         warning = _env_secret_warning()
@@ -9489,8 +9501,8 @@ def _auth_cli(command: str, client_id: str) -> int:
         print("forma-mcp: no client id — set APS_CLIENT_ID or pass --client-id.", file=sys.stderr)
         return 2
     if not _keyring():
-        hint = ("FORMA_MCP_REQUIRE_KEYCHAIN=1 is set, so the APS_CLIENT_SECRET fallback is "
-                "disabled too." if _require_keychain()
+        hint = ("keychain-only mode (the default) also disables the APS_CLIENT_SECRET "
+                "fallback; set FORMA_MCP_REQUIRE_KEYCHAIN=0 to use it." if _require_keychain()
                 else "keep the secret in APS_CLIENT_SECRET instead.")
         print(f"forma-mcp: no OS keychain available — {hint}", file=sys.stderr)
         return 1
@@ -9546,7 +9558,9 @@ def run(argv: list[str] | None = None):
         sys.exit(
             f"forma-mcp: missing {', '.join(missing)}. Set APS_CLIENT_ID in your MCP server config "
             "and store the secret in the OS keychain with `forma-mcp auth set-secret`"
-            + ("." if _require_keychain() else " (or set APS_CLIENT_SECRET in the config).")
+            + (". On a machine with no OS keychain, set FORMA_MCP_REQUIRE_KEYCHAIN=0 and "
+               "APS_CLIENT_SECRET instead." if _require_keychain()
+               else " (or set APS_CLIENT_SECRET in the config).")
         )
     warning = _env_secret_warning()
     if warning:

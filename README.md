@@ -94,7 +94,7 @@ Or add it by hand to `~/.claude.json`:
 }
 ```
 
-No keychain on the machine (e.g. a headless Linux box)? Put `APS_CLIENT_SECRET` in the `env` block instead — an env value always wins over the keychain, so existing configs keep working.
+No keychain on the machine (e.g. a headless Linux box)? Add `FORMA_MCP_REQUIRE_KEYCHAIN=0` and put `APS_CLIENT_SECRET` in the `env` block. Since v0.14.0 the server is **keychain-only by default** and ignores `APS_CLIENT_SECRET` unless you opt out like this (upgrading with the secret in the config? Move it with `forma-mcp auth set-secret`; the startup message says so).
 
 Restart Claude Code (or `/mcp` → reconnect), then run `claude mcp list`. `forma-mcp` should show as connected. The first tool call opens a browser for the Autodesk login.
 
@@ -105,14 +105,12 @@ The plain install above resolves the *latest* compatible versions of the server'
 ```bash
 claude mcp add forma-mcp --scope user \
   -e APS_CLIENT_ID=your_client_id \
-  -e FORMA_MCP_REQUIRE_KEYCHAIN=1 \
   -- uvx -c https://raw.githubusercontent.com/lfcastel/Forma-MCP/<commit-sha>/constraints.txt \
          --from git+https://github.com/lfcastel/Forma-MCP@<commit-sha> forma-mcp
 ```
 
 - **`@<commit-sha>`** — a full 40-character commit hash is immutable. Release tags (`v*`) are also protected on GitHub (a ruleset blocks moving or deleting them), but a commit hash doesn't depend on repository settings. `git ls-remote https://github.com/lfcastel/Forma-MCP refs/tags/v0.4.0` prints a tag's commit.
 - **`-c …/constraints.txt`** — pins every direct *and* transitive dependency to an exact version (generated with `uv pip compile --universal --generate-hashes` and a 14-day cooling-off window, so no freshly published release is ever picked up). CI installs this exact set and scans it with `pip-audit` on every change. Note: `uvx` enforces the *versions* in a constraints file but not its hashes; for a **hash-verified** install use a venv: `uv pip install --require-hashes -r constraints.txt && uv pip install --no-deps git+https://github.com/lfcastel/Forma-MCP@<commit-sha>`.
-- **`FORMA_MCP_REQUIRE_KEYCHAIN=1`** — keychain-only mode: see [Optional environment variables](#optional-environment-variables).
 
 ### Read-only mode (for testers)
 
@@ -152,11 +150,11 @@ Add these to the `-e` flags or the `env` block as needed.
 
 `FORMA_MCP_HOME` (optional, default `~/.forma-mcp`) is the per-user data directory; see [Data directory](#data-directory).
 
-`APS_CLIENT_SECRET` (optional) supplies the client secret directly instead of the OS keychain; it takes precedence when set. Because that usually means the secret sits in plain text in the MCP config, the server prints a **warning** at startup (and `forma-mcp auth status` shows it) whenever the env var is used although a keychain is available.
+`APS_CLIENT_SECRET` (optional, only together with `FORMA_MCP_REQUIRE_KEYCHAIN=0`) supplies the client secret directly instead of the OS keychain; it then takes precedence. Because that usually means the secret sits in plain text in the MCP config, the server prints a **warning** at startup (and `forma-mcp auth status` shows it) when the env var is set but ignored (keychain-only mode), or used although a keychain is available.
 
 `APS_CALLBACK_PORT` (optional, default `8080`) is the local port of the browser-login callback. Change it only if 8080 is taken, and register `http://localhost:<port>/oauth/callback` as a callback URL on your APS app (it must match exactly).
 
-`FORMA_MCP_REQUIRE_KEYCHAIN=1` (optional, recommended on managed machines) is **keychain-only mode**: `APS_CLIENT_SECRET` is ignored, so the secret can only come from the OS keychain, and the refresh token is never written to a plaintext file — if no keychain is usable it is kept in memory for that process only. `FORMA_MCP_KEYRING=0` turns the keychain off entirely (the secret must then come from `APS_CLIENT_SECRET`, and the refresh token falls back to an owner-only `tokens.json` in the data directory).
+**Keychain-only mode is the default** (since v0.14.0): `APS_CLIENT_SECRET` is ignored, so the secret can only come from the OS keychain, and the refresh token is never written to a plaintext file — if no keychain is usable it is kept in memory for that process only. `FORMA_MCP_REQUIRE_KEYCHAIN=0` (optional, only for a machine with no usable OS keychain, e.g. headless Linux or a container) opts out: `APS_CLIENT_SECRET` is then accepted and the refresh token falls back to an owner-only `tokens.json` in the data directory. `FORMA_MCP_KEYRING=0` turns the keychain off entirely (combine it with the opt-out).
 
 `FORMA_MCP_READ_ONLY=1` (optional) is **read-only mode**, the same as the `--read-only` flag; see [Read-only mode](#read-only-mode-for-testers).
 
@@ -801,7 +799,7 @@ List the file packages in "Northgate Tower" and the files in each
 
 ## Security & credentials
 
-- **Client secret** — stored in the **OS keychain** by `forma-mcp auth set-secret`, never in a file. `APS_CLIENT_SECRET` in the MCP config also works, but leaves the secret in plain text in `~/.claude.json`.
+- **Client secret** — stored in the **OS keychain** by `forma-mcp auth set-secret`, never in a file. `APS_CLIENT_SECRET` in the MCP config is refused by default (keychain-only mode); it only works with the `FORMA_MCP_REQUIRE_KEYCHAIN=0` opt-out, meant for machines without a keychain, and leaves the secret in plain text in `~/.claude.json`.
 - **3-legged OAuth** — only the refresh token is stored (keychain, or an owner-only `~/.forma-mcp/tokens.json` without one); the access token stays in memory. The browser login uses PKCE.
 - **2-legged OAuth** — the app token is kept in memory only.
 - **Managing stored credentials:**

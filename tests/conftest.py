@@ -37,6 +37,9 @@ def _no_real_keychain(monkeypatch):
     in-memory 3-legged access token."""
     import aps_mcp
     monkeypatch.setenv("FORMA_MCP_KEYRING", "0")
+    # The test env is a machine with no keychain and APS_CLIENT_SECRET set, so opt out of
+    # keychain-only mode (the default); tests of the default set the env var themselves.
+    monkeypatch.setenv("FORMA_MCP_REQUIRE_KEYCHAIN", "0")
     # Off by default; setenv (not delenv) so a direct os.environ write by run() is undone.
     monkeypatch.setenv("FORMA_MCP_READ_ONLY", "")
     monkeypatch.setattr(aps_mcp, "_user_token_cache", {"token": None, "expires_at": 0})
