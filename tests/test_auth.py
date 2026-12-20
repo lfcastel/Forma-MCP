@@ -197,7 +197,9 @@ async def test_refresh_retries_with_token_rotated_by_another_process(fake_keyrin
 
     respx.post(TOKEN_URL).mock(side_effect=_token)
     assert await aps_mcp.get_access_token() == "at"
-    assert seen == ["stale", "fresh"]
+    # The stale token is tried twice: a 400 is retried once without `data:search` (a
+    # login predating that scope can't be refreshed with it), then the rotated one wins.
+    assert seen == ["stale", "stale", "fresh"]
     assert fake_keyring.store[_rt_key()] == "next"
 
 
