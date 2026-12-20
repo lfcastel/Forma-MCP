@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Daily re-audit: a vulnerability published after the last push still fails a run
+  # (and emails the repo owner) instead of waiting for the next change.
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
 
 # Least privilege for the workflow token: CI only needs to read the repo.
 permissions:
@@ -12,6 +17,8 @@ permissions:
 
 jobs:
   test:
+    # Code doesn't change on the daily schedule: only the audit job needs to re-run.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true

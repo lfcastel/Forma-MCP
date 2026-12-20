@@ -816,7 +816,7 @@ List the file packages in "Northgate Tower" and the files in each
   Run them via `uvx --from git+https://github.com/lfcastel/Forma-MCP@<tag> forma-mcp auth ...`; add `--read-only` for the separate read-only login.
 - **Hardened tool arguments** — ids that end up in API URLs are validated before any request, so text picked up from ACC content can't redirect a call elsewhere.
 - **Credentials pinned to Autodesk** — the auth header is only ever sent to `developer.api.autodesk.com`.
-- **Supply chain** — few dependencies, hash-pinned installs, pinned CI actions, `pip-audit` and Dependabot on every change, immutable release tags.
+- **Supply chain** — few dependencies, hash-pinned installs, pinned CI actions, `pip-audit` on every change (a required check) and daily, Dependabot, immutable release tags.
 - **Whose permissions apply** — 3-legged tools act as **the signed-in user** with their ACC permissions; 2-legged tools (account directory, hub onboarding, project lookup by id) act as **the app** on every account where the integration is activated. Activating the Custom Integration is therefore an account-admin decision.
 - **Defensive input handling** — ambiguous or oversized inputs are refused rather than guessed, and local state files are written owner-only and symlink-safe.
 - **Read-only mode** (`--read-only`): tokens carry read scopes only, so Autodesk rejects writes. See [Read-only mode](#read-only-mode-for-testers).
