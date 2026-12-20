@@ -126,14 +126,34 @@ def test_require_keychain_ignores_env_secret(monkeypatch, fake_keyring):
     assert aps_mcp._client_secret() == "kc-secret"
 
 
-def test_env_secret_still_wins_by_default(monkeypatch, fake_keyring):
+@pytest.mark.parametrize("value", [None, "", "1", "yes", "garbage"])
+def test_keychain_only_is_the_default(monkeypatch, fake_keyring, value):
     monkeypatch.setenv("APS_CLIENT_SECRET", "env-secret")
-    monkeypatch.delenv("FORMA_MCP_REQUIRE_KEYCHAIN", raising=False)
+    if value is None:
+        monkeypatch.delenv("FORMA_MCP_REQUIRE_KEYCHAIN", raising=False)
+    else:
+        monkeypatch.setenv("FORMA_MCP_REQUIRE_KEYCHAIN", value)
+    assert aps_mcp._require_keychain() is True
+    assert aps_mcp._client_secret() == ""
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", " off "])
+def test_opt_out_lets_env_secret_win(monkeypatch, fake_keyring, value):
+    monkeypatch.setenv("APS_CLIENT_SECRET", "env-secret")
+    monkeypatch.setenv("FORMA_MCP_REQUIRE_KEYCHAIN", value)
+    assert aps_mcp._require_keychain() is False
     assert aps_mcp._client_secret() == "env-secret"
 
 
-def test_env_secret_warning_only_when_keychain_available(monkeypatch, fake_keyring):
+def test_env_secret_warning_when_ignored_by_default(monkeypatch, fake_keyring):
     monkeypatch.setenv("APS_CLIENT_SECRET", "env-secret")
+    monkeypatch.delenv("FORMA_MCP_REQUIRE_KEYCHAIN", raising=False)
+    warning = aps_mcp._env_secret_warning()
+    assert "ignored" in warning and "FORMA_MCP_REQUIRE_KEYCHAIN=0" in warning
+
+
+def test_env_secret_warning_only_when_keychain_available(monkeypatch, fake_keyring):
+    monkeypatch.setenv("APS_CLIENT_SECRET", "env-secret")  # conftest opts out (=0)
     assert "forma-mcp auth set-secret" in aps_mcp._env_secret_warning()
     monkeypatch.setattr(aps_mcp, "_keyring", lambda: None)  # headless box: env var is the only option
     assert aps_mcp._env_secret_warning() is None
@@ -146,9 +166,16 @@ def test_require_keychain_never_writes_plaintext_token(monkeypatch):
     assert not os.path.exists(aps_mcp._token_file())
 
 
-def test_plaintext_fallback_still_works_without_flag(monkeypatch):
+def test_default_never_writes_plaintext_token(monkeypatch):
     import os
-    monkeypatch.delenv("FORMA_MCP_REQUIRE_KEYCHAIN", raising=False)
+    monkeypatch.delenv("FORMA_MCP_REQUIRE_KEYCHAIN", raising=False)  # no keychain (conftest)
+    aps_mcp._save_refresh_token("rt-123")
+    assert not os.path.exists(aps_mcp._token_file())
+
+
+def test_plaintext_fallback_still_works_with_opt_out(monkeypatch):
+    import os
+    monkeypatch.setenv("FORMA_MCP_REQUIRE_KEYCHAIN", "0")
     aps_mcp._save_refresh_token("rt-123")
     assert os.path.exists(aps_mcp._token_file())
 
@@ -157,4 +184,11 @@ def test_run_refuses_env_secret_in_keychain_only_mode(monkeypatch):
     monkeypatch.setenv("APS_CLIENT_SECRET", "env-secret")
     monkeypatch.setenv("FORMA_MCP_REQUIRE_KEYCHAIN", "1")
     with pytest.raises(SystemExit, match="OS keychain"):
+        aps_mcp.run([])
+
+
+def test_run_refuses_env_secret_by_default_and_names_the_opt_out(monkeypatch):
+    monkeypatch.setenv("APS_CLIENT_SECRET", "env-secret")
+    monkeypatch.delenv("FORMA_MCP_REQUIRE_KEYCHAIN", raising=False)
+    with pytest.raises(SystemExit, match="FORMA_MCP_REQUIRE_KEYCHAIN=0"):
         aps_mcp.run([])
