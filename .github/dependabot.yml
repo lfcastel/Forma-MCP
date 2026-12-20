@@ -9,6 +9,11 @@ updates:
     cooldown:
       default-days: 14
     open-pull-requests-limit: 5
+    # One weekly PR for all Python updates: every PR rewrites constraints.txt, and
+    # packages released in lockstep (pydantic + pydantic-core) only install together.
+    groups:
+      python-deps:
+        patterns: ["*"]
     ignore:
       # MCP SDK 2.x removed the low-level Server.list_tools()/call_tool() API this
       # server is built on (see the `mcp<2` pin in pyproject.toml). Drop this rule
@@ -20,5 +25,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
     cooldown:
       default-days: 14
